@@ -11,13 +11,20 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import Depends, FastAPI
+from fastapi import Body, Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from . import domain
+from . import bag_domain, domain
 from .db import connect, init_db
-from .schemas import CardCreate, ExchangeCreate, ReturnListCreate
+from .schemas import (
+    BagSealCreate,
+    BagUnsealCreate,
+    CardCreate,
+    ExchangeCreate,
+    PickupClaimCreate,
+    ReturnListCreate,
+)
 
 
 @asynccontextmanager
@@ -27,15 +34,19 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="集卡换卡退回系统",
+    title="集卡换卡退回 + 代管袋领袋拆袋系统",
     description=(
-        "登记卡号与初始持有人；登记“两人各出一张卡”的换卡单并按双方现持卡号核对入账。"
-        "凭原单号生成退回清单：前向闭包拉入之后办成且未退的牵连换卡单，"
-        "按从新到旧、可实际还卡的顺序给出“谁把哪张卡还给谁”。"
-        "确认时重算范围：变化则出新清单且本次不入账；无关新换卡不影响确认。"
-        "确认在一个事务内更新整份清单的持卡人，重复确认幂等。"
+        "集卡换卡退回域：登记卡号与初始持有人；登记“两人各出一张卡”的换卡单并按双方现持卡号"
+        "核对入账；凭原单号生成退回清单，确认时重算范围、原子退回，重复确认幂等。\n\n"
+        "代管袋域（本次新增）：会务员 `POST /bags/seal` 填会员与袋内卡号，逐卡核对"
+        "“卡归该会员且不在柜台其他袋中”，一张不符整袋退回；全部通过即发领袋单 `PK-...`。"
+        "开单后换卡、退回照常入账；袋内卡只要在领袋前随一次入账换了持有人，领袋单即刻作废"
+        "（后来换回也不能领）。`GET /bags/pending-unseal` 列出待拆袋中转过手的卡与现持有人；"
+        "作废袋须经 `POST /bags/{bag_no}/unseal` 确认拆袋后，卡才能重新装袋。"
+        "会员凭单号 `POST /pickups/claim` 一次领走整袋：首次领成放行并出回执，再扫原单只回放"
+        "原回执；领取与换卡/退回并发时由 SQLite 写锁保证先办成的为准。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -144,3 +155,85 @@ def get_return_list(list_no: str, conn=Depends(get_conn)) -> dict[str, Any]:
           summary="确认清单：范围变了则返回新清单且不入账；未变则原子退回，重复确认幂等")
 def confirm_return_list(list_no: str, conn=Depends(get_conn)) -> dict[str, Any]:
     return domain.confirm_return_list(conn, list_no)
+
+
+# ---------------------------------------------------------------------------
+# 代管袋：封袋 / 待拆查询 / 拆袋
+# ---------------------------------------------------------------------------
+
+@app.post("/bags/seal", tags=["代管袋·封袋与拆袋"], status_code=201,
+          summary="会务员封袋：填会员和袋里卡号，逐卡核对（归该会员且不在其他袋），通过即发领袋单；一张不符整袋退回")
+@app.post("/bags", tags=["代管袋·封袋与拆袋"], status_code=201,
+          summary="封袋的集合根路径别名：POST /bags（请求体同 /bags/seal）")
+def seal_bag(body: BagSealCreate, conn=Depends(get_conn)) -> dict[str, Any]:
+    return bag_domain.seal_bag(conn, body.member, body.card_nos, body.operator)
+
+
+@app.get("/bags", tags=["代管袋·封袋与拆袋"],
+         summary="列出代管袋（可按 status=sealed/void/picked_up/unsealed 或 member 过滤）")
+def list_bags(status: str | None = None, member: str | None = None,
+              conn=Depends(get_conn)) -> list[dict[str, Any]]:
+    return bag_domain.list_bags(conn, status, member)
+
+
+@app.get("/bags/pending-unseal", tags=["代管袋·封袋与拆袋"],
+         summary="查待拆（已作废）的袋：逐袋列出转过手的卡及其现持有人与转手链")
+@app.get("/bags/pending", tags=["代管袋·封袋与拆袋"],
+         summary="/bags/pending-unseal 的短路径别名（同一待拆袋清单）")
+def list_pending_unseal(conn=Depends(get_conn)) -> dict[str, Any]:
+    return bag_domain.list_pending_unseal(conn)
+
+
+@app.get("/bags/{bag_no}", tags=["代管袋·封袋与拆袋"],
+         summary="查看单个袋：状态、领袋单、袋内卡（封袋持有人/现持有人/转手记录）与事件流水")
+def get_bag(bag_no: str, conn=Depends(get_conn)) -> dict[str, Any]:
+    return bag_domain.get_bag_detail(conn, bag_no)
+
+
+@app.post("/bags/{bag_no}/unseal", tags=["代管袋·封袋与拆袋"],
+          summary="柜台确认拆袋：仅作废袋可拆；拆袋后袋内卡解除占用才能重新装袋（重复调用幂等回放）")
+@app.post("/bags/{bag_no}/open", tags=["代管袋·封袋与拆袋"],
+          summary="/bags/{bag_no}/unseal 的别名（确认拆袋/开袋）")
+def unseal_bag(bag_no: str, body: BagUnsealCreate | None = Body(default=None),
+                conn=Depends(get_conn)) -> dict[str, Any]:
+    return bag_domain.unseal_bag(conn, bag_no, body.operator if body is not None else None)
+
+
+@app.post("/bags/{bag_no}/claim", tags=["领袋单·柜台领取"],
+          summary="按袋号领袋的别名：POST /bags/{bag_no}/claim（等价于 /pickups/claim 填该单号/袋号）")
+@app.post("/bags/{bag_no}/pickup", tags=["领袋单·柜台领取"],
+          summary="按袋号领袋的另一别名：POST /bags/{bag_no}/pickup")
+def claim_bag_by_path(bag_no: str, conn=Depends(get_conn)) -> dict[str, Any]:
+    return bag_domain.claim_pickup(conn, bag_no)
+
+
+# ---------------------------------------------------------------------------
+# 领袋单：会员凭单整袋领取 / 回执回放 / 查询
+# ---------------------------------------------------------------------------
+
+@app.post("/pickups/claim", tags=["领袋单·柜台领取"],
+          summary="会员凭领袋单号（order_no 或 pickup_no）一次领走整袋；首次领成放行出回执，再扫原单只回原回执，作废单 409")
+def claim_pickup(body: PickupClaimCreate, conn=Depends(get_conn)) -> dict[str, Any]:
+    code = (body.pickup_no or body.order_no or "").strip()
+    if not code:
+        raise domain.DomainError("请提供领袋单号（pickup_no 或 order_no）", 400)
+    return bag_domain.claim_pickup(conn, code)
+
+
+@app.post("/pickups/{pickup_no}/claim", tags=["领袋单·柜台领取"],
+          summary="路径式领袋：POST /pickups/{pickup_no}/claim（单号也可填袋号）")
+@app.post("/pickups/{pickup_no}", tags=["领袋单·柜台领取"],
+          summary="路径式领袋的简短别名：POST /pickups/{pickup_no}")
+def claim_pickup_by_path(pickup_no: str, conn=Depends(get_conn)) -> dict[str, Any]:
+    return bag_domain.claim_pickup(conn, pickup_no)
+
+
+@app.get("/pickups", tags=["领袋单·柜台领取"], summary="列出全部领袋单及其袋状态")
+def list_pickups(conn=Depends(get_conn)) -> list[dict[str, Any]]:
+    return bag_domain.list_pickup_orders(conn)
+
+
+@app.get("/pickups/{pickup_no}", tags=["领袋单·柜台领取"],
+         summary="按领袋单号查询领袋单与对应袋详情（单号或袋号均可）")
+def get_pickup(pickup_no: str, conn=Depends(get_conn)) -> dict[str, Any]:
+    return bag_domain.get_pickup_detail(conn, pickup_no)

@@ -104,6 +104,10 @@ def card_history(conn: sqlite3.Connection, card_no: str) -> dict[str, Any]:
         (card_no, card_no),
     ).fetchall()
     card["exchanges"] = [dict(r) for r in rows]
+    # 代管袋占用情况（sealed/void 袋中的卡仍在柜台占用；已领走/已拆袋为 None）。
+    from .bag_domain import current_bag_membership
+
+    card["bag_membership"] = current_bag_membership(conn, card_no)
     return card
 
 
@@ -176,6 +180,18 @@ def register_exchange(conn: sqlite3.Connection, data: ExchangeCreate) -> dict[st
         # 入账：交换两张卡的现持有人（同一事务，一次更新）。
         conn.execute("UPDATE cards SET current_holder=? WHERE card_no=?", (party_b, card_a))
         conn.execute("UPDATE cards SET current_holder=? WHERE card_no=?", (party_a, card_b))
+
+        # 代管袋联动：若这两张卡中有装在柜台未拆袋里的，本次入账换持有人
+        # 会在同一事务内登记转手流水并把对应领袋单作废（与入账同提交）。
+        from .bag_domain import record_holder_changes
+
+        record_holder_changes(
+            conn,
+            [(card_a, party_a, party_b), (card_b, party_b, party_a)],
+            ref_type="exchange",
+            ref_no=order_no,
+            seq=seq,
+        )
 
     order = get_exchange(conn, order_no)
     order["holders_after"] = {card_a: party_b, card_b: party_a}
@@ -547,6 +563,7 @@ def confirm_return_list(conn: sqlite3.Connection, list_no: str) -> dict[str, Any
             }
         else:
             # 范围未变：按计划逐步核对现持有人并更新，整份清单一次提交。
+            before_holders: dict[str, str] = {}
             for step in plan["steps"]:
                 card_row = conn.execute(
                     "SELECT current_holder FROM cards WHERE card_no=?", (step["card_no"],)
@@ -564,10 +581,27 @@ def confirm_return_list(conn: sqlite3.Connection, list_no: str) -> dict[str, Any
                             "actual_holder": card_row["current_holder"],
                         },
                     )
+                before_holders.setdefault(step["card_no"], card_row["current_holder"])
                 conn.execute(
                     "UPDATE cards SET current_holder=? WHERE card_no=?",
                     (step["to_party"], step["card_no"]),
                 )
+
+            # 代管袋联动：退回确认也是一次入账；凡袋内卡因此换了持有人，
+            # 同一事务内登记转手并作废对应领袋单。
+            from .bag_domain import record_holder_changes
+
+            changes: list[tuple[str, str, str]] = []
+            for card_no, before in before_holders.items():
+                after_row = conn.execute(
+                    "SELECT current_holder FROM cards WHERE card_no=?", (card_no,)
+                ).fetchone()
+                after = after_row["current_holder"] if after_row is not None else before
+                if after != before:
+                    changes.append((card_no, before, after))
+            record_holder_changes(
+                conn, changes, ref_type="return_list", ref_no=list_no
+            )
 
             order_nos = [g["order_no"] for g in plan["groups"]]
             placeholders = ",".join("?" for _ in order_nos)
