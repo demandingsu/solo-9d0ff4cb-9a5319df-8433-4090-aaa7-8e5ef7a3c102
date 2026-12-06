@@ -1,0 +1,27 @@
+services:
+  card-return:
+    build: .
+    image: card-return:latest
+    container_name: card-return
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库文件落在命名卷中，容器重建数据不丢
+      DB_PATH: /data/cards.db
+    volumes:
+      - carddata:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 8s
+
+volumes:
+  carddata:
+    name: card-return-data

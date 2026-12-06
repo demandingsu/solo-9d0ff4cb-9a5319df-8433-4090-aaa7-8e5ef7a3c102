@@ -1,0 +1,120 @@
+"""SQLite 连接管理与建表脚本。
+
+设计要点：
+- 每张卡登记 ``card_no``（卡号，主键）与 ``initial_holder``（初始持有人），
+  ``current_holder`` 由已入账换卡单/已确认退回清单在事务中维护。
+- 换卡单 ``exchanges`` 用全局单调 ``seq`` 表示办成先后；``status`` 为
+  ``posted``（已入账/办成）或 ``refunded``（已被某份退回清单退回）。
+- 退回清单 ``return_lists`` + ``return_items`` + ``return_steps`` 保存
+  开单时的完整快照；确认时会按最新数据重算闭包并比对 ``scope_key``。
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+from pathlib import Path
+
+# 容器内由 docker-compose 注入 DB_PATH=/data/cards.db（命名卷挂载）；
+# 本地直接运行时默认落在 ./data/cards.db。
+_DEFAULT_PATH = "/data/cards.db" if Path("/data").is_dir() else "./data/cards.db"
+DB_PATH: str = os.environ.get("DB_PATH", _DEFAULT_PATH)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS cards (
+    card_no         TEXT PRIMARY KEY,
+    initial_holder  TEXT NOT NULL,
+    current_holder  TEXT NOT NULL,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS exchanges (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_no         TEXT NOT NULL UNIQUE,
+    seq              INTEGER NOT NULL UNIQUE,
+    party_a          TEXT NOT NULL,
+    card_a           TEXT NOT NULL REFERENCES cards(card_no),
+    party_b          TEXT NOT NULL,
+    card_b           TEXT NOT NULL REFERENCES cards(card_no),
+    status           TEXT NOT NULL DEFAULT 'posted'
+                     CHECK (status IN ('posted', 'refunded')),
+    refund_list_no   TEXT,
+    refunded_at      TEXT,
+    created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_exchanges_card_a ON exchanges(card_a);
+CREATE INDEX IF NOT EXISTS idx_exchanges_card_b ON exchanges(card_b);
+CREATE INDEX IF NOT EXISTS idx_exchanges_seq    ON exchanges(seq);
+CREATE INDEX IF NOT EXISTS idx_exchanges_status ON exchanges(status);
+
+CREATE TABLE IF NOT EXISTS return_lists (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    list_no            TEXT NOT NULL UNIQUE,
+    original_order_no  TEXT NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'draft'
+                       CHECK (status IN ('draft', 'confirmed', 'superseded')),
+    scope_key          TEXT NOT NULL,
+    projection_json    TEXT,
+    derived_from       TEXT,
+    superseded_by      TEXT,
+    confirm_count      INTEGER NOT NULL DEFAULT 0,
+    created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+    applied_at         TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_rl_original ON return_lists(original_order_no);
+CREATE INDEX IF NOT EXISTS idx_rl_status   ON return_lists(status);
+
+CREATE TABLE IF NOT EXISTS return_items (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    list_no     TEXT NOT NULL REFERENCES return_lists(list_no),
+    order_no    TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('original', 'implicated')),
+    seq         INTEGER NOT NULL,
+    position    INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_return_items_list_order
+    ON return_items(list_no, order_no);
+
+CREATE TABLE IF NOT EXISTS return_steps (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    list_no     TEXT NOT NULL REFERENCES return_lists(list_no),
+    step_no     INTEGER NOT NULL,
+    order_no    TEXT NOT NULL,
+    from_party  TEXT NOT NULL,
+    card_no     TEXT NOT NULL,
+    to_party    TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    UNIQUE (list_no, step_no)
+);
+"""
+
+
+def connect(db_path: str | None = None) -> sqlite3.Connection:
+    """打开一个 SQLite 连接（autocommit 模式，事务由业务层显式控制）。"""
+    path = db_path or DB_PATH
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        path,
+        isolation_level=None,  # 显式 BEGIN IMMEDIATE / COMMIT / ROLLBACK
+        timeout=15,
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 15000")
+    return conn
+
+
+def init_db(conn: sqlite3.Connection | None = None) -> None:
+    """建表（幂等）。传入连接时不关闭它。"""
+    own = conn is None
+    if own:
+        conn = connect()
+    try:
+        conn.executescript(SCHEMA)
+    finally:
+        if own:
+            conn.close()
